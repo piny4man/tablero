@@ -256,9 +256,14 @@ pub async fn run_commands(mut commands: CommandReceiver, updates: MsgSender) -> 
         else {
             continue;
         };
+        // External screens are the DDC/CI executor's; with no panel the
+        // widget names one of them.
         let Some(connection) = &connection else {
             continue;
         };
+        if !is_kernel_backlight(&device) {
+            continue;
+        }
         if let Err(error) = adjust_device(
             connection,
             Path::new(SYSFS_BACKLIGHT),
@@ -290,6 +295,11 @@ pub async fn run_commands(mut commands: CommandReceiver, updates: MsgSender) -> 
 /// into the logind brightness adjust path.
 pub fn is_safe_backlight_device(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+/// True for a kernel backlight logind can set; false for an external screen.
+pub fn is_kernel_backlight(name: &str) -> bool {
+    is_safe_backlight_device(name) && !name.starts_with(crate::ddc::NAME_PREFIX)
 }
 
 #[hotpath::measure]
@@ -410,6 +420,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let producer = BacklightProducer::at(temp.path().to_path_buf(), Duration::from_millis(1));
         assert_eq!(producer.name(), "linux-backlight");
+    }
+
+    #[test]
+    fn external_screens_are_not_sent_to_logind() {
+        assert!(is_kernel_backlight("intel_backlight"));
+        assert!(!is_kernel_backlight("ddc:i2c-18"));
+        assert!(!is_kernel_backlight("../brightness"));
     }
 
     #[test]

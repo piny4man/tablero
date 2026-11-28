@@ -30,6 +30,7 @@ pub mod widget;
 pub mod backlight;
 pub mod bluetooth;
 pub mod command;
+pub mod ddc;
 pub mod hypridle;
 pub mod hyprland;
 pub mod networkmanager;
@@ -1198,6 +1199,7 @@ fn message_kind(msg: &Msg) -> &'static str {
         Msg::Workspaces(_) => "workspaces",
         Msg::Battery(_) => "battery",
         Msg::Backlight(_) => "backlight",
+        Msg::ExternalBacklight(_) => "external-backlight",
         Msg::System(_) => "system",
         Msg::Network(_) => "network",
         Msg::Bluetooth(_) => "bluetooth",
@@ -1219,6 +1221,7 @@ fn snapshot_key(msg: &Msg) -> String {
         Msg::Workspaces(_) => "workspaces".into(),
         Msg::Battery(_) => "battery".into(),
         Msg::Backlight(_) => "backlight".into(),
+        Msg::ExternalBacklight(_) => "external-backlight".into(),
         Msg::System(_) => "system".into(),
         Msg::Network(_) => "network".into(),
         Msg::Bluetooth(_) => "bluetooth".into(),
@@ -1768,6 +1771,13 @@ fn run_internal(
     if config.uses_widget(WidgetKind::Backlight) {
         producers.push(Box::new(BacklightProducer::new()));
     }
+    // External screens get their own worker thread; the sender feeds it the
+    // scroll steps the command bridge forwards.
+    let ddc_requests = ddc_enabled(&config).then(|| {
+        let (requests, steps) = std::sync::mpsc::channel();
+        producers.push(Box::new(ddc::DdcProducer::new(steps)));
+        requests
+    });
     if config.uses_widget(WidgetKind::System) {
         producers.push(Box::new(
             config
@@ -1815,7 +1825,7 @@ fn run_internal(
                 .map_or_else(HypridleProducer::new, HypridleProducer::with_interval),
         ));
     }
-    run_loop(config, producers, config_path, instance)
+    run_loop(config, producers, ddc_requests, config_path, instance)
 }
 
 /// Run the config poll timer until the watcher no longer needs one. `polling`
@@ -1838,6 +1848,11 @@ fn start_config_polling(handle: &LoopHandle<'static, App>, polling: &Rc<Cell<boo
     if let Err(error) = inserted {
         error!("config reload timer could not start: {error}");
     }
+}
+
+/// Whether the backlight widget also drives external screens over DDC/CI.
+fn ddc_enabled(config: &Config) -> bool {
+    config.uses_widget(WidgetKind::Backlight) && config.widget.backlight.ddc.unwrap_or(true)
 }
 
 fn power_profiles_settings(config: &Config) -> PowerProfilesSettings {
@@ -1875,12 +1890,13 @@ pub fn run_with_producers(
     producers: Vec<Box<dyn Producer>>,
     config_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
-    run_loop(config, producers, config_path, None)
+    run_loop(config, producers, None, config_path, None)
 }
 
 fn run_loop(
     config: Config,
     producers: Vec<Box<dyn Producer>>,
+    ddc_requests: Option<std::sync::mpsc::Sender<ddc::Adjust>>,
     config_path: Option<PathBuf>,
     mut instance: Option<lifecycle::Instance>,
 ) -> Result<(), Box<dyn Error>> {
@@ -2037,6 +2053,11 @@ fn run_loop(
             power_tx,
             hypridle_tx,
         ];
+        if let Some(requests) = ddc_requests {
+            let (ddc_tx, ddc_rx) = command_channel();
+            bridge.spawn_task("ddc-commands", ddc::run_commands(ddc_rx, requests));
+            app.commands.push(ddc_tx);
+        }
         Some(bridge)
     };
 
@@ -2575,6 +2596,18 @@ mod scroll_tests {
     use super::*;
     use crate::render::{POPUP_FALLBACK_BACKGROUND, popup_background};
     use smithay_client_toolkit::seat::pointer::AxisScroll;
+
+    #[test]
+    fn external_screens_follow_the_backlight_widget_and_its_ddc_switch() {
+        let parse = |text: &str| Config::from_toml_str(text).unwrap();
+        assert!(!ddc_enabled(&parse("[bar]\nmodules-right = [\"clock\"]\n")));
+        assert!(ddc_enabled(&parse(
+            "[bar]\nmodules-right = [\"backlight\"]\n"
+        )));
+        assert!(!ddc_enabled(&parse(
+            "[bar]\nmodules-right = [\"backlight\"]\n[widget.backlight]\nddc = false\n"
+        )));
+    }
 
     #[test]
     fn theme_reload_replays_latest_producers_into_rebuilt_dashboards() {

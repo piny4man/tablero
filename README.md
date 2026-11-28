@@ -151,11 +151,15 @@ and launch the updated binary once; commands cannot control pre-support bars.
   - **Battery** — percentage and charge state via UPower (blank when no battery
     is present). Hovering shows the state, percent, and UPower's time to empty
     or full when it knows one.
-  - **Backlight** — screen brightness read directly from Linux sysfs. **Opt-in**:
-    add `"backlight"` to a zone. Scroll up/down over the widget to adjust the
-    selected device through systemd-logind, without `brightnessctl` or another
-    status bar. Device state follows native udev events with periodic recovery
-    polling, and the widget reserves no slot when no screen backlight is present.
+  - **Backlight** — screen brightness read directly from Linux sysfs, plus
+    external screens over DDC/CI. **Opt-in**: add `"backlight"` to a zone.
+    Scroll up/down over the widget to adjust the laptop panel (through
+    systemd-logind) and every external screen together, without
+    `brightnessctl`, `ddcutil`, or another status bar. The label shows the
+    panel, or the first external screen on a desktop; hovering lists every
+    screen. Panel state follows native udev events with periodic recovery
+    polling; external screens are re-read every 10 seconds. The widget reserves
+    no slot when no screen answers.
   - **System** — CPU and memory load sampled from procfs. Hovering shows CPU
     load and memory used over total in GiB.
   - **Updates** — available Arch Linux package updates from `anzen`, or from
@@ -649,7 +653,7 @@ The values shown are the defaults. `interval` is read from the top-level
 `[widget.*]` table when the bar starts; one producer feeds every output, so it
 has no per-monitor form and a change needs a restart.
 
-The backlight module has four module-specific fields:
+The backlight module has six module-specific fields:
 
 ```toml
 [bar]
@@ -660,11 +664,20 @@ device = "intel_backlight" # optional; auto-selects the largest range when absen
 format = "{icon}  {percent}%"
 format-icons = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
 scroll-step = 1
+tooltip = true             # list every screen on hover
+ddc = true                 # also drive external screens over DDC/CI
 ```
 
 Only `{icon}` and `{percent}` are accepted in `format`. Icons are selected from
-low to high brightness. Scrolling requires an active systemd-logind session;
-display remains available if logind cannot perform writes.
+low to high brightness. Scrolling the panel requires an active systemd-logind
+session; display remains available if logind cannot perform writes.
+
+External screens are found on the GPU's `/dev/i2c-*` buses (DDC/CI address
+`0x37`, VCP feature `0x10`). The user needs read/write access to those buses:
+load `i2c-dev` and install the `ddcutil` package, whose udev rule grants the
+seat user access to GPU buses. A screen reachable over both its I2C and its
+DisplayPort AUX bus is driven once. Set `ddc = false` to keep the widget on the
+panel only.
 
 The power-profiles-daemon module is enabled by default and uses the daemon's
 advertised profile order for click rotation:
