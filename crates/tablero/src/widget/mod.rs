@@ -97,6 +97,8 @@ pub enum Msg {
     Battery(Option<Battery>),
     /// The available Linux screen-backlight devices changed.
     Backlight(Vec<Backlight>),
+    /// The external screens that answer DDC/CI brightness changed.
+    ExternalBacklight(Vec<Backlight>),
     /// A fresh system-pressure sample: current CPU and memory load.
     System(SystemStats),
     /// The network connectivity changed; `None` means no network is available

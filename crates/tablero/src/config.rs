@@ -429,6 +429,9 @@ pub struct WidgetStyleConfig {
     /// a pure PPD client on every machine (Framework, desktop, …).
     #[serde(rename = "hardware-control")]
     pub hardware_control: Option<bool>,
+    /// Control external screens over DDC/CI from the backlight widget.
+    /// Defaults to `true`; set `false` to keep the widget on the kernel panel.
+    pub ddc: Option<bool>,
     /// Privileged helper that writes platform sysfs. Absent searches `PATH`
     /// for `tablero-qc71-set-mode`, then `qc71-set-mode`.
     #[serde(rename = "hardware-helper")]
@@ -623,6 +626,9 @@ impl WidgetStyleConfig {
         }
         if self.hardware_control.is_some() {
             base.hardware_control = self.hardware_control;
+        }
+        if self.ddc.is_some() {
+            base.ddc = self.ddc;
         }
         if self.hardware_helper.is_some() {
             base.hardware_helper = self.hardware_helper.clone();
@@ -1622,7 +1628,8 @@ impl Config {
                                         .and_then(FormatIconsConfig::ramp)
                                         .cloned(),
                                 )
-                                .with_scroll_step(style_config.scroll_step),
+                                .with_scroll_step(style_config.scroll_step)
+                                .with_tooltip(style_config.tooltip),
                         ) as Box<dyn Widget>,
                         WidgetKind::PowerProfilesDaemon => Box::new(
                             PowerProfilesWidget::new(bounds)
@@ -3168,6 +3175,17 @@ mod tests {
             resolved.widget.backlight.device.as_deref(),
             Some("intel_backlight")
         );
+    }
+
+    #[test]
+    fn backlight_external_screens_and_tooltip_can_be_turned_off() {
+        let config = Config::from_toml_str(
+            "[bar]\nmodules-right = [\"backlight\"]\n[widget.backlight]\nddc = false\ntooltip = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.widget.backlight.ddc, Some(false));
+        assert_eq!(config.widget.backlight.tooltip, Some(false));
+        assert_eq!(Config::default().widget.backlight.ddc, None);
     }
 
     #[test]

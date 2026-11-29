@@ -4,7 +4,7 @@ use crate::icon::BuiltinIcon;
 use crate::render::{Bounds, RenderContext};
 
 use super::{
-    Command, IconSetting, Msg, ResolvedIcon, ScrollDirection, Widget, WidgetStyle,
+    Command, IconSetting, Msg, ResolvedIcon, ScrollDirection, Tooltip, Widget, WidgetStyle,
     draw_icon_content, measure_icon_content,
 };
 
@@ -16,6 +16,10 @@ pub struct Backlight {
     name: String,
     percent: u8,
     max_brightness: u32,
+    /// Display name for an external screen (its EDID model); `None` for a
+    /// kernel backlight device, which is shown by its kind.
+    label: Option<String>,
+    external: bool,
 }
 
 impl Backlight {
@@ -30,6 +34,37 @@ impl Backlight {
             name: name.into(),
             percent,
             max_brightness,
+            label: None,
+            external: false,
+        }
+    }
+
+    /// An external screen controlled over DDC/CI, from its raw VCP values.
+    /// `model` is the name its EDID reports, when it has one.
+    pub fn external(
+        name: impl Into<String>,
+        model: Option<String>,
+        brightness: u32,
+        max_brightness: u32,
+    ) -> Self {
+        let mut backlight = Self::new(name, brightness, max_brightness);
+        backlight.label = model;
+        backlight.external = true;
+        backlight
+    }
+
+    /// Whether this is an external screen rather than a kernel backlight.
+    pub fn is_external(&self) -> bool {
+        self.external
+    }
+
+    /// What the tooltip calls this screen: the external screen's model, its
+    /// bus name when the EDID has none, or `Built-in` for a kernel backlight.
+    pub fn label(&self) -> &str {
+        match (&self.label, self.external) {
+            (Some(label), _) => label,
+            (None, true) => self.name.strip_prefix("ddc:").unwrap_or(&self.name),
+            (None, false) => "Built-in",
         }
     }
 
@@ -64,10 +99,16 @@ pub fn validate_backlight_format(format: &str) -> Result<(), String> {
     super::validate_placeholders(format, &["icon", "percent"])
 }
 
-/// A text widget showing and controlling the selected screen backlight.
+/// A text widget showing and controlling screen brightness: the selected
+/// kernel backlight and every external screen that answers DDC/CI.
+///
+/// The label shows the panel, or the first external screen when there is no
+/// panel. A scroll moves every screen together; the tooltip lists them all.
 pub struct BacklightWidget {
     bounds: Bounds,
     state: Option<Backlight>,
+    externals: Vec<Backlight>,
+    tooltip: bool,
     style: WidgetStyle,
     preferred_device: Option<String>,
     format: String,
@@ -83,6 +124,8 @@ impl BacklightWidget {
         Self {
             bounds,
             state: None,
+            externals: Vec::new(),
+            tooltip: true,
             style: WidgetStyle::default(),
             preferred_device: None,
             format: DEFAULT_FORMAT.to_string(),
@@ -128,11 +171,38 @@ impl BacklightWidget {
         self
     }
 
+    /// Set whether hovering shows the tooltip.
+    pub fn with_tooltip(mut self, tooltip: Option<bool>) -> Self {
+        if let Some(tooltip) = tooltip {
+            self.tooltip = tooltip;
+        }
+        self
+    }
+
+    /// Every screen and its brightness, one per line: the panel first.
+    pub fn tooltip_text(&self) -> Option<String> {
+        if !self.tooltip {
+            return None;
+        }
+        let lines: Vec<String> = self
+            .state
+            .iter()
+            .chain(&self.externals)
+            .map(|screen| format!("{}: {}%", screen.label(), screen.percent))
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The screen the label shows: the panel, else the first external screen.
+    fn shown(&self) -> Option<&Backlight> {
+        self.state.as_ref().or(self.externals.first())
+    }
+
     /// The format template — the icon slot marked by `{icon}`, with `{percent}`
     /// already substituted — or empty while no device is available (so the widget
     /// reserves no slot).
     fn template(&self) -> String {
-        let Some(backlight) = &self.state else {
+        let Some(backlight) = self.shown() else {
             return String::new();
         };
         self.format
@@ -165,20 +235,29 @@ fn builtin_level(percent: u8) -> u8 {
 
 impl Widget for BacklightWidget {
     fn update(&mut self, msg: &Msg) -> bool {
-        let Msg::Backlight(devices) = msg else {
-            return false;
-        };
-        let next = select_backlight(devices, self.preferred_device.as_deref()).cloned();
-        if self.state == next {
-            return false;
+        match msg {
+            Msg::Backlight(devices) => {
+                let next = select_backlight(devices, self.preferred_device.as_deref()).cloned();
+                if self.state == next {
+                    return false;
+                }
+                self.state = next;
+                true
+            }
+            Msg::ExternalBacklight(screens) => {
+                if &self.externals == screens {
+                    return false;
+                }
+                self.externals.clone_from(screens);
+                true
+            }
+            _ => false,
         }
-        self.state = next;
-        true
     }
 
     #[hotpath::measure(impl_type = "BacklightWidget")]
     fn draw(&self, ctx: &mut RenderContext) {
-        if let Some(backlight) = &self.state {
+        if let Some(backlight) = self.shown() {
             draw_icon_content(
                 ctx,
                 &self.style,
@@ -192,7 +271,7 @@ impl Widget for BacklightWidget {
 
     #[hotpath::measure(impl_type = "BacklightWidget")]
     fn measure(&self, ctx: &mut RenderContext, _height: u32) -> u32 {
-        match &self.state {
+        match self.shown() {
             Some(backlight) => measure_icon_content(
                 ctx,
                 &self.style,
@@ -216,11 +295,22 @@ impl Widget for BacklightWidget {
         if px < b.x || px >= b.x + b.width || py < b.y || py >= b.y + b.height {
             return None;
         }
-        let device = self.state.as_ref()?;
+        let device = self.shown()?;
         Some(Command::AdjustBacklight {
             device: device.name.clone(),
             direction,
             step: self.scroll_step,
+        })
+    }
+
+    fn tooltip_at(&self, px: u32, py: u32) -> Option<Tooltip> {
+        let b = self.bounds;
+        if px < b.x || px >= b.x + b.width || py < b.y || py >= b.y + b.height {
+            return None;
+        }
+        Some(Tooltip {
+            text: self.tooltip_text()?,
+            bounds: self.bounds,
         })
     }
 }
@@ -315,6 +405,64 @@ mod tests {
             })
         );
         assert_eq!(widget.on_scroll(0, 10, ScrollDirection::Increase), None);
+    }
+
+    fn externals() -> Msg {
+        Msg::ExternalBacklight(vec![
+            Backlight::external("ddc:i2c-18", Some("MSI MAG".into()), 25, 100),
+            Backlight::external("ddc:i2c-19", None, 50, 100),
+        ])
+    }
+
+    #[test]
+    fn external_screens_alone_show_and_scroll_the_first_one() {
+        let mut widget = BacklightWidget::new(Bounds::new(0, 0, 100, 32));
+        assert!(widget.update(&externals()));
+        assert_eq!(widget.template(), "{icon} 25%");
+        assert_eq!(
+            widget.on_scroll(10, 10, ScrollDirection::Decrease),
+            Some(Command::AdjustBacklight {
+                device: "ddc:i2c-18".into(),
+                direction: ScrollDirection::Decrease,
+                step: 1.0,
+            })
+        );
+    }
+
+    #[test]
+    fn the_panel_keeps_the_label_and_external_screens_join_the_tooltip() {
+        let mut widget = BacklightWidget::new(Bounds::new(0, 0, 100, 32));
+        widget.update(&Msg::Backlight(vec![Backlight::new(
+            "intel_backlight",
+            80,
+            100,
+        )]));
+        assert!(widget.update(&externals()));
+        assert_eq!(widget.template(), "{icon} 80%");
+        assert_eq!(
+            widget.tooltip_text().as_deref(),
+            Some("Built-in: 80%\nMSI MAG: 25%\ni2c-19: 50%")
+        );
+        assert_eq!(
+            widget.on_scroll(10, 10, ScrollDirection::Increase),
+            Some(Command::AdjustBacklight {
+                device: "intel_backlight".into(),
+                direction: ScrollDirection::Increase,
+                step: 1.0,
+            })
+        );
+        // The same screens again change nothing.
+        assert!(!widget.update(&externals()));
+    }
+
+    #[test]
+    fn tooltip_can_be_turned_off_and_is_absent_without_screens() {
+        let widget = BacklightWidget::new(Bounds::new(0, 0, 100, 32));
+        assert_eq!(widget.tooltip_text(), None);
+        let mut widget = widget.with_tooltip(Some(false));
+        widget.update(&externals());
+        assert_eq!(widget.tooltip_text(), None);
+        assert_eq!(widget.tooltip_at(10, 10), None);
     }
 
     #[test]
