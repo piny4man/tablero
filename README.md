@@ -139,7 +139,10 @@ and launch the updated binary once; commands cannot control pre-support bars.
 - Renders, left to right, a set of **widgets** driven by a typed message
   architecture, each repainting only when its visible state actually changes:
   - **Workspaces** — the Hyprland workspace set, active one bracketed and drawn
-    in the accent color. **Click a workspace to switch to it.**
+    in the accent color. **Click a workspace to switch to it.** Special
+    workspaces (scratchpads) follow the numbered ones on their monitor: a
+    terminal icon for `scratch`, the first letter for any other, accent-filled
+    while shown. **Click one to show or hide it.**
   - **Title** — the active window's title on the bound monitor (default in the
     center zone). Each bar shows its own monitor's focused window; focus changes
     on one output leave other bars unchanged. Long titles are truncated with

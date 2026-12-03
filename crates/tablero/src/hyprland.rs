@@ -40,15 +40,23 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::widget::{ActiveWindow, Command, Msg, Workspaces};
+use crate::widget::{ActiveWindow, Command, Msg, SpecialWorkspace, Workspaces};
 
 use crate::command::CommandReceiver;
 use crate::producer::{MsgSender, Producer, ProducerFuture, ProducerResult};
 
-/// One element of the `j/workspaces` array; the id and the monitor that owns it.
+/// Name prefix of a special workspace (a scratchpad).
+const SPECIAL_PREFIX: &str = "special:";
+
+/// One element of the `j/workspaces` array; the id, the name and the monitor
+/// that owns it.
 #[derive(Deserialize)]
 struct RawWorkspace {
-    id: i32,
+    /// `null` for a special workspace on Hyprland 0.57+ (older releases gave
+    /// it a negative id).
+    id: Option<i32>,
+    #[serde(default)]
+    name: String,
     /// The connector name of the monitor this workspace lives on. Optional so a
     /// trimmed reply without it still parses (falling back to the global view).
     #[serde(default)]
@@ -61,20 +69,66 @@ struct RawActiveWorkspace {
     id: i32,
 }
 
-/// One element of the `j/monitors` array: a connector name and the workspace it
-/// currently shows.
+/// One element of the `j/monitors` array: a connector name, the workspace it
+/// currently shows, and the special workspace shown over it (empty name when
+/// none; absent on older Hyprland).
 #[derive(Deserialize)]
 struct RawMonitor {
     name: String,
     #[serde(rename = "activeWorkspace")]
     active_workspace: RawActiveWorkspace,
+    #[serde(rename = "specialWorkspace", default)]
+    special_workspace: Option<RawSpecialRef>,
 }
 
-/// Parse the JSON array returned by `j/workspaces`, pairing each id with the
-/// monitor that owns it (Hyprland always reports it; absent → `None`).
+/// A monitor's `specialWorkspace` object; only the name is needed.
+#[derive(Deserialize)]
+struct RawSpecialRef {
+    #[serde(default)]
+    name: String,
+}
+
+impl RawWorkspace {
+    fn is_special(&self) -> bool {
+        self.id.is_none() || self.name.starts_with(SPECIAL_PREFIX)
+    }
+}
+
+/// Parse the JSON array returned by `j/workspaces`, pairing each numbered
+/// workspace's id with the monitor that owns it (Hyprland always reports it;
+/// absent → `None`). Special workspaces are left out; see
+/// [`parse_special_entries`].
 pub fn parse_workspace_entries(json: &str) -> serde_json::Result<Vec<(i32, Option<String>)>> {
     let raw: Vec<RawWorkspace> = serde_json::from_str(json)?;
-    Ok(raw.into_iter().map(|w| (w.id, w.monitor)).collect())
+    Ok(raw
+        .into_iter()
+        .filter(|w| !w.is_special())
+        .filter_map(|w| Some((w.id?, w.monitor)))
+        .collect())
+}
+
+/// The special workspaces in a `j/workspaces` reply, as `(monitor, full
+/// name)` pairs. One without a monitor is left out.
+fn parse_special_entries(json: &str) -> serde_json::Result<Vec<(String, String)>> {
+    let raw: Vec<RawWorkspace> = serde_json::from_str(json)?;
+    Ok(raw
+        .into_iter()
+        .filter(RawWorkspace::is_special)
+        .filter_map(|w| Some((w.monitor?, w.name)))
+        .collect())
+}
+
+/// The special workspace each monitor is showing, as `(monitor, full name)`
+/// pairs, from a `j/monitors` reply.
+fn parse_shown_specials(json: &str) -> serde_json::Result<Vec<(String, String)>> {
+    let raw: Vec<RawMonitor> = serde_json::from_str(json)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|m| {
+            let name = m.special_workspace?.name;
+            (!name.is_empty()).then_some((m.name, name))
+        })
+        .collect())
 }
 
 /// Parse the JSON array returned by `j/workspaces` into its workspace ids,
@@ -180,7 +234,18 @@ pub fn snapshot_with_monitors(
         .collect();
     let focused = parse_active(active_json)?;
     let actives = parse_monitors(monitors_json)?;
-    Ok(Workspaces::with_monitors(workspaces, actives, focused))
+    let shown = parse_shown_specials(monitors_json)?;
+    let specials = parse_special_entries(workspaces_json)?
+        .into_iter()
+        .map(|(monitor, name)| {
+            let is_shown = shown.iter().any(|(m, n)| *m == monitor && *n == name);
+            let short = name
+                .strip_prefix(SPECIAL_PREFIX)
+                .unwrap_or(&name)
+                .to_string();
+            (monitor, SpecialWorkspace::new(short, is_shown))
+        });
+    Ok(Workspaces::with_monitors(workspaces, actives, focused).with_specials(specials))
 }
 
 /// Translate a typed [`Command`] into the Hyprland `.socket.sock` request that
@@ -202,8 +267,31 @@ pub fn dispatch_request(command: &Command) -> Option<String> {
         Command::SwitchWorkspace(id) => {
             Some(format!("dispatch hl.dsp.focus({{ workspace = {id} }})"))
         }
+        Command::ToggleSpecialWorkspace(name) => Some(format!(
+            "dispatch hl.dsp.workspace.toggle_special({})",
+            lua_string(name)
+        )),
         _ => None,
     }
+}
+
+/// `text` as a double-quoted Lua string literal.
+fn lua_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '\n' => quoted.push_str("\\n"),
+            c if c.is_control() => {}
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Drain `commands` from the render loop and execute each over Hyprland IPC.
@@ -876,6 +964,89 @@ mod tests {
         assert_eq!(
             dispatch_request(&Command::SwitchWorkspace(4)).as_deref(),
             Some("dispatch hl.dsp.focus({ workspace = 4 })")
+        );
+    }
+
+    // Hyprland 0.57 reports a special workspace with a null id. Trimmed from a
+    // live reply with a scratchpad terminal open on DP-1.
+    const SPECIAL_WORKSPACES_JSON: &str = r#"[
+        {"id": 1, "name": "1", "monitor": "DP-1", "windows": 1},
+        {"id": 5, "name": "5", "monitor": "DP-2", "windows": 2},
+        {"id": null, "address": "special:scratch", "type": "special",
+         "name": "special:scratch", "monitor": "DP-1", "windows": 1}
+    ]"#;
+    const SPECIAL_MONITORS_JSON: &str = r#"[
+        {"name": "DP-1", "focused": true,
+         "activeWorkspace": {"address": "1", "id": 1, "type": "normal", "name": "1"},
+         "specialWorkspace": {"address": "special:scratch", "type": "special",
+                              "name": "special:scratch"}},
+        {"name": "DP-2", "focused": false,
+         "activeWorkspace": {"address": "5", "id": 5, "type": "normal", "name": "5"},
+         "specialWorkspace": {"address": "", "type": "", "name": ""}}
+    ]"#;
+
+    #[test]
+    fn a_special_workspace_with_a_null_id_does_not_break_the_list() {
+        let entries = parse_workspace_entries(SPECIAL_WORKSPACES_JSON).expect("valid json");
+        assert_eq!(
+            entries,
+            vec![(1, Some("DP-1".to_string())), (5, Some("DP-2".to_string()))]
+        );
+    }
+
+    #[test]
+    fn older_negative_special_ids_are_left_out_of_the_numbered_set() {
+        let json = r#"[
+            {"id": 1, "name": "1", "monitor": "DP-1"},
+            {"id": -98, "name": "special:scratch", "monitor": "DP-1"}
+        ]"#;
+        assert_eq!(parse_workspaces(json).expect("valid json"), vec![1]);
+    }
+
+    #[test]
+    fn snapshot_with_monitors_carries_special_workspaces() {
+        let snapshot =
+            snapshot_with_monitors(SPECIAL_WORKSPACES_JSON, ACTIVE_JSON, SPECIAL_MONITORS_JSON)
+                .expect("valid json");
+        assert_eq!(snapshot.ids_for("DP-1"), vec![1]);
+        assert_eq!(snapshot.ids_for("DP-2"), vec![5]);
+        assert_eq!(
+            snapshot.specials_for("DP-1"),
+            vec![SpecialWorkspace::new("scratch", true)]
+        );
+        assert!(snapshot.specials_for("DP-2").is_empty());
+    }
+
+    #[test]
+    fn a_hidden_special_workspace_is_listed_but_not_shown() {
+        let snapshot =
+            snapshot_with_monitors(SPECIAL_WORKSPACES_JSON, ACTIVE_JSON, MONITORS_JSON_DP)
+                .expect("valid json");
+        assert_eq!(
+            snapshot.specials_for("DP-1"),
+            vec![SpecialWorkspace::new("scratch", false)]
+        );
+    }
+
+    // Monitors without the specialWorkspace field (older Hyprland).
+    const MONITORS_JSON_DP: &str = r#"[
+        {"name": "DP-1", "activeWorkspace": {"id": 1, "name": "1"}},
+        {"name": "DP-2", "activeWorkspace": {"id": 5, "name": "5"}}
+    ]"#;
+
+    #[test]
+    fn toggle_special_workspace_maps_to_a_dispatch_request() {
+        assert_eq!(
+            dispatch_request(&Command::ToggleSpecialWorkspace("scratch".into())).as_deref(),
+            Some(r#"dispatch hl.dsp.workspace.toggle_special("scratch")"#)
+        );
+    }
+
+    #[test]
+    fn a_special_workspace_name_is_quoted_safely() {
+        assert_eq!(
+            dispatch_request(&Command::ToggleSpecialWorkspace(r#"a"b\c"#.into())).as_deref(),
+            Some(r#"dispatch hl.dsp.workspace.toggle_special("a\"b\\c")"#)
         );
     }
 }

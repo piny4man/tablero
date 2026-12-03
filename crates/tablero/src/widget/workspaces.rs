@@ -12,7 +12,8 @@ use crate::render::{BG, Bounds, FG, RenderContext};
 use super::{Command, Msg, Widget, WidgetStyle, draw_centered};
 
 /// The projection of a snapshot that a single widget renders: the ids to show,
-/// in order, and which one (if any) is active in that widget's scope.
+/// in order, which one (if any) is active in that widget's scope, and the
+/// special workspaces that follow them.
 ///
 /// A widget scoped to a monitor and one with no scope (the global fallback)
 /// both reduce to a `View`; the redraw policy compares `View`s, so a widget
@@ -22,25 +23,88 @@ use super::{Command, Msg, Widget, WidgetStyle, draw_centered};
 struct View {
     ids: Vec<i32>,
     active: Option<i32>,
+    specials: Vec<SpecialWorkspace>,
 }
 
 impl View {
-    /// The display label: ids joined by spaces, with the active one bracketed
-    /// (e.g. `1 [2] 3`).
+    /// The display label: ids joined by spaces, with the active one bracketed,
+    /// then each special workspace as `*name`, bracketed while shown
+    /// (e.g. `1 [2] 3 [*scratch]`).
     fn label(&self) -> String {
-        self.ids
+        self.items()
             .iter()
-            .map(|&id| {
-                if Some(id) == self.active {
-                    format!("[{id}]")
-                } else {
-                    id.to_string()
-                }
+            .map(|item| match item {
+                Item::Workspace(id) if Some(*id) == self.active => format!("[{id}]"),
+                Item::Workspace(id) => id.to_string(),
+                Item::Special(special) if special.shown => format!("[*{}]", special.name),
+                Item::Special(special) => format!("*{}", special.name),
             })
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// Every cell in display order: the numbered workspaces, then the special ones.
+    fn items(&self) -> Vec<Item> {
+        self.ids
+            .iter()
+            .copied()
+            .map(Item::Workspace)
+            .chain(self.specials.iter().cloned().map(Item::Special))
+            .collect()
+    }
 }
+
+/// One cell of the widget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Item {
+    /// A numbered workspace.
+    Workspace(i32),
+    /// A special workspace (a scratchpad).
+    Special(SpecialWorkspace),
+}
+
+/// A special workspace (a scratchpad): its name without the `special:`
+/// prefix, and whether its monitor is showing it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpecialWorkspace {
+    name: String,
+    shown: bool,
+}
+
+impl SpecialWorkspace {
+    /// A special workspace called `name`, shown or hidden.
+    pub fn new(name: impl Into<String>, shown: bool) -> Self {
+        Self {
+            name: name.into(),
+            shown,
+        }
+    }
+
+    /// Its name, without the `special:` prefix.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether its monitor is showing it.
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// The text its cell shows: a terminal icon for the scratchpad, otherwise
+    /// the name's first letter, uppercased (`*` for an unnamed one).
+    pub fn glyph(&self) -> String {
+        if self.name == "scratch" {
+            return SCRATCH_GLYPH.to_string();
+        }
+        self.name
+            .chars()
+            .next()
+            .map_or_else(|| "*".to_string(), |c| c.to_uppercase().collect())
+    }
+}
+
+/// Nerd Font `nf-oct-terminal`, for the `scratch` special workspace.
+const SCRATCH_GLYPH: &str = "\u{f489}";
 
 /// A normalized, monitor-aware snapshot of the Hyprland workspace set.
 ///
@@ -65,6 +129,8 @@ pub struct Workspaces {
     active_by_monitor: BTreeMap<String, i32>,
     /// The globally focused active workspace (the global view's highlight).
     active: i32,
+    /// Each special workspace paired with its owning monitor, sorted.
+    specials: Vec<(String, SpecialWorkspace)>,
 }
 
 impl Workspaces {
@@ -130,6 +196,7 @@ impl Workspaces {
             ids,
             active_by_monitor,
             active,
+            specials: Vec::new(),
         }
     }
 
@@ -170,12 +237,45 @@ impl Workspaces {
             Some(m) => View {
                 ids: self.ids_for(m),
                 active: self.active_for(m),
+                specials: self.specials_for(m),
             },
             None => View {
                 ids: self.ids.clone(),
                 active: Some(self.active),
+                specials: self.all_specials(),
             },
         }
+    }
+
+    /// Attach special workspaces, each paired with the monitor that owns it.
+    pub fn with_specials<S: Into<String>>(
+        mut self,
+        specials: impl IntoIterator<Item = (S, SpecialWorkspace)>,
+    ) -> Self {
+        self.specials = specials
+            .into_iter()
+            .map(|(monitor, special)| (monitor.into(), special))
+            .collect();
+        self.specials.sort();
+        self.specials.dedup();
+        self
+    }
+
+    /// The special workspaces owned by `monitor`, sorted by name.
+    pub fn specials_for(&self, monitor: &str) -> Vec<SpecialWorkspace> {
+        self.specials
+            .iter()
+            .filter(|(m, _)| m == monitor)
+            .map(|(_, special)| special.clone())
+            .collect()
+    }
+
+    /// Every special workspace, on any monitor, sorted by name.
+    fn all_specials(&self) -> Vec<SpecialWorkspace> {
+        let mut specials: Vec<SpecialWorkspace> =
+            self.specials.iter().map(|(_, s)| s.clone()).collect();
+        specials.sort();
+        specials
     }
 
     /// The display label of the global view, with the active workspace
@@ -246,7 +346,8 @@ impl WorkspaceWidget {
         self.view().label()
     }
 
-    /// The per-item cells: each `(id, bounds)` pair is one workspace's slot.
+    /// The per-item cells: each `(item, bounds)` pair is one workspace's slot,
+    /// numbered workspaces first, then special ones.
     ///
     /// Items are laid out left-to-right from the widget origin in square cells as
     /// wide as the widget is tall (so each scales with the bar height and the
@@ -255,7 +356,7 @@ impl WorkspaceWidget {
     /// [`on_click`](Widget::on_click) read this, so what is painted and what is
     /// clickable are the same regions by construction — and the height-derived
     /// extent keeps [`on_click`](Widget::on_click) free of any render context.
-    fn item_cells(&self) -> Vec<(i32, Bounds)> {
+    fn item_cells(&self) -> Vec<(Item, Bounds)> {
         let side = self.bounds.height;
         if self.bounds.width == 0 || side == 0 {
             return Vec::new();
@@ -263,14 +364,17 @@ impl WorkspaceWidget {
 
         let right = self.bounds.x + self.bounds.width;
         let mut cells = Vec::new();
-        for (i, id) in self.view().ids.into_iter().enumerate() {
+        for (i, item) in self.view().items().into_iter().enumerate() {
             let x = self.bounds.x + side * i as u32;
             if x >= right {
                 // Ran out of room in the widget's slot; stop placing items.
                 break;
             }
             let width = side.min(right - x);
-            cells.push((id, Bounds::new(x, self.bounds.y, width, self.bounds.height)));
+            cells.push((
+                item,
+                Bounds::new(x, self.bounds.y, width, self.bounds.height),
+            ));
         }
         cells
     }
@@ -306,15 +410,18 @@ impl Widget for WorkspaceWidget {
         // One square cell per workspace, each as wide as the row is tall, matching
         // the cells [`item_cells`](WorkspaceWidget::item_cells) will draw (which
         // size off the laid-out `bounds.height` this same value becomes).
-        self.view().ids.len() as u32 * height
+        self.view().items().len() as u32 * height
     }
 
     #[hotpath::measure(impl_type = "WorkspaceWidget")]
     fn draw(&self, ctx: &mut RenderContext) {
         let active = self.view().active;
         let radius = (self.style.radius * ctx.scale_factor()) as f32;
-        for (id, cell) in self.item_cells() {
-            let is_active = Some(id) == active;
+        for (item, cell) in self.item_cells() {
+            let (is_active, label) = match &item {
+                Item::Workspace(id) => (Some(*id) == active, id.to_string()),
+                Item::Special(special) => (special.shown, special.glyph()),
+            };
             let (text, color) = match self.style.background {
                 // Pills enabled (a background is configured): the active item
                 // fills the accent pill, the rest the base background, and the id
@@ -322,13 +429,13 @@ impl Widget for WorkspaceWidget {
                 Some(base) => {
                     let fill = if is_active { self.style.accent } else { base };
                     ctx.fill_rounded_rect(cell, fill, radius);
-                    (id.to_string(), contrast_color(fill))
+                    (label, contrast_color(fill))
                 }
                 // Flat default (no background): the active id is bracketed and
                 // accent-colored, the rest plain foreground — no pill, identical
                 // to the bare bar before any styling.
-                None if is_active => (format!("[{id}]"), self.style.accent),
-                None => (id.to_string(), self.style.foreground),
+                None if is_active => (format!("[{label}]"), self.style.accent),
+                None => (label, self.style.foreground),
             };
             if let Some(border) = self.style.border {
                 ctx.stroke_rounded_rect(
@@ -358,7 +465,10 @@ impl Widget for WorkspaceWidget {
         self.item_cells()
             .into_iter()
             .find(|(_, cell)| cell.contains(px, py))
-            .map(|(id, _)| Command::SwitchWorkspace(id))
+            .map(|(item, _)| match item {
+                Item::Workspace(id) => Command::SwitchWorkspace(id),
+                Item::Special(special) => Command::ToggleSpecialWorkspace(special.name),
+            })
     }
 }
 
@@ -647,5 +757,79 @@ mod tests {
         let mut widget = WorkspaceWidget::new(Bounds::new(0, 0, 320, 32));
         assert!(widget.update(&Msg::Workspaces(multi())));
         assert_eq!(widget.label(), "1 [2] 3 4");
+    }
+
+    // --- Special workspaces (scratchpads) -------------------------------------
+
+    fn with_scratch(shown: bool) -> Workspaces {
+        multi().with_specials([("DP-1", SpecialWorkspace::new("scratch", shown))])
+    }
+
+    #[test]
+    fn a_special_workspace_follows_its_monitors_numbered_ones() {
+        let mut widget = WorkspaceWidget::for_monitor(Bounds::new(0, 0, 320, 32), "DP-1");
+        assert!(widget.update(&Msg::Workspaces(with_scratch(false))));
+        assert_eq!(widget.label(), "1 [2] *scratch");
+    }
+
+    #[test]
+    fn a_shown_special_workspace_is_marked_active() {
+        let mut widget = WorkspaceWidget::for_monitor(Bounds::new(0, 0, 320, 32), "DP-1");
+        widget.update(&Msg::Workspaces(with_scratch(true)));
+        assert_eq!(widget.label(), "1 [2] [*scratch]");
+    }
+
+    #[test]
+    fn another_monitors_special_workspace_is_not_shown_here() {
+        let mut widget = WorkspaceWidget::for_monitor(Bounds::new(0, 0, 320, 32), "HDMI-A-1");
+        widget.update(&Msg::Workspaces(with_scratch(true)));
+        assert_eq!(widget.label(), "[3] 4");
+    }
+
+    #[test]
+    fn the_global_view_lists_every_special_workspace() {
+        let mut widget = WorkspaceWidget::new(Bounds::new(0, 0, 320, 32));
+        widget.update(&Msg::Workspaces(with_scratch(false)));
+        assert_eq!(widget.label(), "1 [2] 3 4 *scratch");
+    }
+
+    #[test]
+    fn showing_or_hiding_a_special_workspace_is_a_visible_change() {
+        let mut widget = WorkspaceWidget::for_monitor(Bounds::new(0, 0, 320, 32), "DP-1");
+        assert!(widget.update(&Msg::Workspaces(multi())));
+        assert!(widget.update(&Msg::Workspaces(with_scratch(false))));
+        assert!(widget.update(&Msg::Workspaces(with_scratch(true))));
+        assert!(!widget.update(&Msg::Workspaces(with_scratch(true))));
+        assert!(widget.update(&Msg::Workspaces(multi())));
+    }
+
+    #[test]
+    fn clicking_a_special_workspace_toggles_it() {
+        let mut widget = WorkspaceWidget::for_monitor(Bounds::new(0, 0, 320, 32), "DP-1");
+        widget.update(&Msg::Workspaces(with_scratch(false)));
+        // 1 -> [0,32), 2 -> [32,64), scratch -> [64,96).
+        assert_eq!(
+            widget.on_click(70, 16, ClickButton::Left),
+            Some(Command::ToggleSpecialWorkspace("scratch".into()))
+        );
+        assert_eq!(
+            widget.on_click(40, 16, ClickButton::Left),
+            Some(Command::SwitchWorkspace(2))
+        );
+    }
+
+    #[test]
+    fn a_special_workspace_takes_one_more_cell() {
+        let mut widget = WorkspaceWidget::for_monitor(Bounds::new(0, 0, 320, 32), "DP-1");
+        widget.update(&Msg::Workspaces(with_scratch(false)));
+        let mut ctx = RenderContext::new(320, 32);
+        assert_eq!(widget.measure(&mut ctx, 32), 3 * 32);
+    }
+
+    #[test]
+    fn the_scratchpad_cell_shows_a_terminal_icon() {
+        assert_eq!(SpecialWorkspace::new("scratch", false).glyph(), "\u{f489}");
+        assert_eq!(SpecialWorkspace::new("music", false).glyph(), "M");
+        assert_eq!(SpecialWorkspace::new("", false).glyph(), "*");
     }
 }
