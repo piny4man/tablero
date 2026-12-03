@@ -58,7 +58,7 @@ pub use tray::{
 };
 pub use updates::{PackageUpdate, PackageUpdates, UpdatesStatus, UpdatesWidget};
 pub use volume::{DeviceKind, Volume, VolumeWidget};
-pub use workspaces::{WorkspaceWidget, Workspaces};
+pub use workspaces::{SpecialWorkspace, WorkspaceWidget, Workspaces};
 
 /// Alert pill background — a muted red, drawn behind a low-battery reading or a
 /// tray item requesting attention.
@@ -183,6 +183,9 @@ impl Msg {
 pub enum Command {
     /// Switch the compositor to the workspace with this id.
     SwitchWorkspace(i32),
+    /// Show or hide the special workspace with this name (without the
+    /// `special:` prefix), on the focused monitor.
+    ToggleSpecialWorkspace(String),
     /// Activate the tray item registered under this address (an SNI
     /// `Activate` request), at the click's screen coordinates.
     ActivateTrayItem {

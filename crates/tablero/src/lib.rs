@@ -1704,6 +1704,7 @@ fn output_key(output: &wl_output::WlOutput) -> OutputId {
 fn command_kind(command: &Command) -> &'static str {
     match command {
         Command::SwitchWorkspace(_) => "switch-workspace",
+        Command::ToggleSpecialWorkspace(_) => "toggle-special-workspace",
         Command::ActivateTrayItem { .. } => "activate-tray-item",
         Command::OpenTrayMenu { .. } => "open-tray-menu",
         Command::ActivateTrayMenuItem { .. } => "activate-tray-menu-item",
