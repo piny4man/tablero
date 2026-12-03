@@ -1957,6 +1957,8 @@ fn run_loop(
     // `outputs` is empty and is lost until that source changes again.
     event_queue.roundtrip(&mut app)?;
 
+    // `tablero brightness` hands its steps to the same worker.
+    let brightness_requests = ddc_requests.clone();
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
     let handle = event_loop.handle();
     app.loop_handle = Some(handle.clone());
@@ -2079,6 +2081,17 @@ fn run_loop(
                         app.exit = true;
                         Ok(())
                     }
+                    lifecycle::Operation::Brightness { increase, step } => ddc::send_step(
+                        brightness_requests.as_ref(),
+                        ddc::Adjust {
+                            direction: if increase {
+                                ScrollDirection::Increase
+                            } else {
+                                ScrollDirection::Decrease
+                            },
+                            step: f64::from(step),
+                        },
+                    ),
                 };
                 request.reply(&metadata, result);
             }

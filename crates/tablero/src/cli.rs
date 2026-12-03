@@ -6,6 +6,11 @@ pub(crate) enum Action {
     Reload,
     Restart,
     Tui,
+    /// Step the external screens' brightness through the running bar.
+    Brightness {
+        increase: bool,
+        step: u8,
+    },
     Help,
 }
 
@@ -20,11 +25,14 @@ pub(crate) struct Cli {
     pub hold: bool,
 }
 
-pub(crate) const HELP: &str = "Usage: tablero [reload|restart] [--instance NAME] [--config PATH]\n       tablero tui [--hold] PROGRAM [ARGS...]\n\nWithout a command, start the bar. Instance defaults to 'default'.\n  reload     Re-read the running instance's config and theme\n  restart    Replace or start the instance in the background\n  tui        Run a terminal program in a centered floating panel\n             --hold: Esc goes to the program; after it exits, wait for a key\n  --instance NAME  Separate named bar (e.g. dev) in this Wayland session\n  --config PATH    Optional config file; restart retains the running path\n  -h, --help       Show this help\n";
+/// Percentage points `tablero brightness` moves by default.
+pub(crate) const DEFAULT_BRIGHTNESS_STEP: u8 = 5;
+
+pub(crate) const HELP: &str = "Usage: tablero [reload|restart] [--instance NAME] [--config PATH]\n       tablero brightness up|down [STEP] [--instance NAME]\n       tablero tui [--hold] PROGRAM [ARGS...]\n\nWithout a command, start the bar. Instance defaults to 'default'.\n  reload     Re-read the running instance's config and theme\n  restart    Replace or start the instance in the background\n  brightness Step the external screens (DDC/CI) by STEP percent, default 5\n  tui        Run a terminal program in a centered floating panel\n             --hold: Esc goes to the program; after it exits, wait for a key\n  --instance NAME  Separate named bar (e.g. dev) in this Wayland session\n  --config PATH    Optional config file; restart retains the running path\n  -h, --help       Show this help\n";
 
 impl Cli {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         let mut cli = Self {
             action: Action::Run,
             instance: "default".into(),
@@ -46,6 +54,25 @@ impl Cli {
                     } else {
                         Action::Restart
                     };
+                    command = true;
+                }
+                Some("brightness") if !command => {
+                    let direction = args.next();
+                    let increase = match direction.as_ref().and_then(|d| d.to_str()) {
+                        Some("up") => true,
+                        Some("down") => false,
+                        _ => return Err("brightness requires up or down".into()),
+                    };
+                    let mut step = DEFAULT_BRIGHTNESS_STEP;
+                    // An optional step follows; an option starts with `--`.
+                    if let Some(value) = args.next_if(|v| !v.to_string_lossy().starts_with("--")) {
+                        step = value
+                            .to_str()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|step| (1..=100).contains(step))
+                            .ok_or("brightness step must be a whole number from 1 to 100")?;
+                    }
+                    cli.action = Action::Brightness { increase, step };
                     command = true;
                 }
                 Some("tui") if !command && !named && cli.config.is_none() => {
@@ -158,6 +185,38 @@ mod tests {
 
         assert!(!parse(&["tui", "btm"]).unwrap().hold);
         assert!(parse(&["tui", "--hold"]).is_err());
+    }
+
+    #[test]
+    fn brightness_takes_a_direction_and_an_optional_step() {
+        let cli = parse(&["brightness", "up"]).unwrap();
+        assert_eq!(
+            cli.action,
+            Action::Brightness {
+                increase: true,
+                step: 5
+            }
+        );
+        let cli = parse(&["--instance", "dev", "brightness", "down", "10"]).unwrap();
+        assert_eq!(
+            cli.action,
+            Action::Brightness {
+                increase: false,
+                step: 10
+            }
+        );
+        assert_eq!(cli.instance, "dev");
+        for args in [
+            vec!["brightness"],
+            vec!["brightness", "sideways"],
+            vec!["brightness", "up", "0"],
+            vec!["brightness", "up", "101"],
+            vec!["brightness", "up", "-5"],
+            vec!["brightness", "up", "five"],
+            vec!["reload", "brightness", "up"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

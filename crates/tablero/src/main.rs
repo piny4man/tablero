@@ -103,6 +103,24 @@ fn execute(
             Ok(())
         }
         cli::Action::Run => run(cli.config, identity, startup),
+        cli::Action::Brightness { increase, step } => {
+            if cli.config.is_some() {
+                return Err(
+                    "brightness goes to the running instance; --config does not apply".into(),
+                );
+            }
+            if identity.is_stopped()? {
+                return Err(format!("instance '{}' is not running", cli.instance).into());
+            }
+            let response = tablero::lifecycle::request(
+                &identity,
+                tablero::lifecycle::Operation::Brightness { increase, step },
+            )?;
+            match response.error {
+                Some(error) => Err(error.into()),
+                None => Ok(()),
+            }
+        }
         cli::Action::Help | cli::Action::Tui => unreachable!(),
     }
 }

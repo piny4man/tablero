@@ -52,6 +52,8 @@ const NULL_LENGTH: u8 = 0x80;
 const ATTEMPTS: usize = 3;
 /// How often the worker re-reads brightness changed from a screen's own menu.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Failed reads in a row before a screen is treated as gone.
+const MAX_MISSES: u8 = 3;
 /// Prefix that marks an external screen's [`Backlight::name`].
 pub const NAME_PREFIX: &str = "ddc:";
 
@@ -238,6 +240,8 @@ struct Screen<B> {
     model: Option<String>,
     current: u16,
     maximum: u16,
+    /// Failed reads since the last good one.
+    misses: u8,
 }
 
 impl<B> Screen<B> {
@@ -282,6 +286,7 @@ fn scan<B: I2cBus>(
                     model,
                     current,
                     maximum,
+                    misses: 0,
                 });
             }
             Err(error) => debug!("ddc: i2c-{number} has an EDID but no brightness: {error}"),
@@ -415,17 +420,25 @@ impl<B: I2cBus, O: FnMut(u32) -> io::Result<B>> Worker<B, O> {
         }
     }
 
+    /// Re-read every screen. A failed read keeps the last value: another
+    /// program (ddcutil) may hold the bus for a moment. Only a screen that
+    /// misses [`MAX_MISSES`] reads in a row is dropped.
     fn refresh(&self, screens: &mut Vec<Screen<B>>) {
         screens.retain_mut(
             |screen| match read_brightness(&mut screen.bus, self.timing) {
                 Ok((current, maximum)) => {
                     screen.current = current;
                     screen.maximum = maximum;
+                    screen.misses = 0;
                     true
                 }
                 Err(error) => {
-                    debug!("ddc: i2c-{} stopped answering: {error}", screen.number);
-                    false
+                    screen.misses += 1;
+                    debug!(
+                        "ddc: i2c-{} missed a read ({}/{MAX_MISSES}): {error}",
+                        screen.number, screen.misses
+                    );
+                    screen.misses < MAX_MISSES
                 }
             },
         );
@@ -518,6 +531,17 @@ impl Producer for DdcProducer {
     }
 }
 
+/// Hand one step to the DDC/CI worker, for `tablero brightness`. `requests`
+/// is `None` when the bar runs without external screen control.
+pub fn send_step(requests: Option<&Sender<Adjust>>, adjust: Adjust) -> Result<(), String> {
+    let requests = requests.ok_or(
+        "external screen brightness is not enabled (needs the backlight widget with ddc on)",
+    )?;
+    requests
+        .send(adjust)
+        .map_err(|_| "the external screen worker has stopped".to_string())
+}
+
 /// Forward backlight scroll steps to the DDC/CI worker. Every step moves
 /// every external screen, whichever screen the widget shows.
 pub async fn run_commands(
@@ -549,6 +573,8 @@ mod tests {
         maximum: u16,
         /// Replies that come back busy before a real one.
         busy: usize,
+        /// Every brightness read fails, as when another program holds the bus.
+        failing: bool,
         writes: Vec<Vec<u8>>,
     }
 
@@ -573,6 +599,7 @@ mod tests {
             current,
             maximum,
             busy: 0,
+            failing: false,
             writes: Vec::new(),
         }))
     }
@@ -609,6 +636,7 @@ mod tests {
             let mut monitor = self.monitor.lock().unwrap();
             match self.address {
                 EDID_ADDRESS => buf.copy_from_slice(&monitor.edid[..buf.len()]),
+                DDC_ADDRESS if monitor.failing => return Err(io::Error::other("bus collision")),
                 DDC_ADDRESS if monitor.busy > 0 => {
                     monitor.busy -= 1;
                     buf.fill(0);
@@ -727,6 +755,94 @@ mod tests {
                 direction: ScrollDirection::Decrease,
                 step: 5.0
             })
+        );
+    }
+
+    fn fake_worker(
+        buses: Vec<(u32, Arc<Mutex<Monitor>>)>,
+    ) -> Worker<FakeBus, impl FnMut(u32) -> io::Result<FakeBus>> {
+        Worker {
+            sysfs: PathBuf::new(),
+            open: move |number| {
+                buses
+                    .iter()
+                    .find(|(bus, _)| *bus == number)
+                    .map(|(_, monitor)| FakeBus {
+                        monitor: monitor.clone(),
+                        address: 0,
+                    })
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            },
+            timing: Timing::NONE,
+            poll: Duration::from_secs(60),
+            _bus: std::marker::PhantomData,
+        }
+    }
+
+    #[test]
+    fn a_screen_that_misses_a_read_keeps_its_last_value() {
+        let msi = monitor("MSI MAG", 1, 25, 100);
+        let mut worker = fake_worker(vec![(9, msi.clone())]);
+        let mut screens = scan(&[9], &mut worker.open, worker.timing);
+        assert_eq!(screens.len(), 1);
+
+        // brightness.sh's ddcutil holds the bus: the read fails, the screen stays.
+        msi.lock().unwrap().failing = true;
+        worker.refresh(&mut screens);
+        assert_eq!(
+            snapshot(&screens)
+                .iter()
+                .map(Backlight::percent)
+                .collect::<Vec<_>>(),
+            vec![25]
+        );
+
+        // The next good read picks up what changed meanwhile.
+        let mut monitor = msi.lock().unwrap();
+        monitor.failing = false;
+        monitor.current = 70;
+        drop(monitor);
+        worker.refresh(&mut screens);
+        assert_eq!(
+            snapshot(&screens)
+                .iter()
+                .map(Backlight::percent)
+                .collect::<Vec<_>>(),
+            vec![70]
+        );
+    }
+
+    #[test]
+    fn a_screen_that_keeps_missing_reads_is_dropped() {
+        let msi = monitor("MSI MAG", 1, 25, 100);
+        let mut worker = fake_worker(vec![(9, msi.clone())]);
+        let mut screens = scan(&[9], &mut worker.open, worker.timing);
+        msi.lock().unwrap().failing = true;
+        for _ in 1..MAX_MISSES {
+            worker.refresh(&mut screens);
+            assert_eq!(screens.len(), 1);
+        }
+        worker.refresh(&mut screens);
+        assert!(screens.is_empty());
+    }
+
+    #[test]
+    fn a_step_reaches_the_worker_or_says_why_not() {
+        let up = Adjust {
+            direction: ScrollDirection::Increase,
+            step: 5.0,
+        };
+        assert!(send_step(None, up).unwrap_err().contains("not enabled"));
+
+        let (requests, steps) = mpsc::channel();
+        send_step(Some(&requests), up).unwrap();
+        assert_eq!(steps.try_recv().unwrap(), up);
+
+        drop(steps);
+        assert!(
+            send_step(Some(&requests), up)
+                .unwrap_err()
+                .contains("stopped")
         );
     }
 

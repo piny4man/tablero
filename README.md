@@ -682,6 +682,19 @@ seat user access to GPU buses. A screen reachable over both its I2C and its
 DisplayPort AUX bus is driven once. Set `ddc = false` to keep the widget on the
 panel only.
 
+Brightness keys can step the external screens through the running bar, which
+already holds their buses, instead of running `ddcutil` beside it:
+
+```sh
+tablero brightness up      # every external screen 5 points brighter
+tablero brightness down 10 # every external screen 10 points darker
+```
+
+The change is sent at once and the widget shows it straight away. The command
+fails when no bar is running or `ddc` is off, so a key script can fall back to
+`ddcutil`. A screen that misses a read (another program holding its bus) keeps
+its last value; it is dropped only after three misses in a row.
+
 The power-profiles-daemon module is enabled by default and uses the daemon's
 advertised profile order for click rotation:
 
