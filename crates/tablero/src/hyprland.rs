@@ -96,8 +96,8 @@ impl RawWorkspace {
 
 /// Parse the JSON array returned by `j/workspaces`, pairing each numbered
 /// workspace's id with the monitor that owns it (Hyprland always reports it;
-/// absent → `None`). Special workspaces are left out; see
-/// [`parse_special_entries`].
+/// absent → `None`). Special workspaces are left out; [`snapshot_with_monitors`]
+/// reads them separately.
 pub fn parse_workspace_entries(json: &str) -> serde_json::Result<Vec<(i32, Option<String>)>> {
     let raw: Vec<RawWorkspace> = serde_json::from_str(json)?;
     Ok(raw
