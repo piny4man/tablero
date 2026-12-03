@@ -137,6 +137,13 @@ pub enum Operation {
     Status,
     Reload,
     Stop,
+    /// Step every external screen's brightness by `step` percentage points.
+    Brightness {
+        /// Brighter when true, darker when false.
+        increase: bool,
+        /// Percentage points of each screen's maximum.
+        step: u8,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -363,6 +370,48 @@ mod tests {
         assert_eq!(response.error.as_deref(), Some("invalid theme"));
         assert_eq!(response.metadata.config_path(), Some(config));
         client.join().unwrap();
+    }
+
+    #[test]
+    fn a_brightness_step_crosses_the_socket_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Identity::at(dir.path(), "wayland-1", "default").unwrap();
+        let mut instance = Instance::claim(identity.clone(), None).unwrap();
+        let channel = instance.listen().unwrap();
+        let metadata = instance.metadata.clone();
+        let mut event_loop = calloop::EventLoop::<Option<Operation>>::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(channel, move |event, _, seen| {
+                if let calloop::channel::Event::Msg(incoming) = event {
+                    *seen = Some(incoming.operation);
+                    incoming.reply(&metadata, Ok(()));
+                }
+            })
+            .unwrap();
+        let client = thread::spawn(move || {
+            request(
+                &identity,
+                Operation::Brightness {
+                    increase: false,
+                    step: 10,
+                },
+            )
+        });
+        let mut seen = None;
+        while seen.is_none() {
+            event_loop
+                .dispatch(Duration::from_secs(1), &mut seen)
+                .unwrap();
+        }
+        assert!(matches!(
+            seen,
+            Some(Operation::Brightness {
+                increase: false,
+                step: 10
+            })
+        ));
+        assert!(client.join().unwrap().unwrap().error.is_none());
     }
 
     #[test]
