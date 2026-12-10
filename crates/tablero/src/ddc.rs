@@ -54,6 +54,8 @@ const ATTEMPTS: usize = 3;
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// Failed reads in a row before a screen is treated as gone.
 const MAX_MISSES: u8 = 3;
+/// Poll rounds between scans while fewer screens answer than are connected.
+const RESCAN_ROUNDS: u32 = 6;
 /// Prefix that marks an external screen's [`Backlight::name`].
 pub const NAME_PREFIX: &str = "ddc:";
 
@@ -233,6 +235,20 @@ pub fn connected_screens(sysfs: &Path) -> Vec<String> {
     connected
 }
 
+/// How many of the connected DRM connectors are external screens, the ones
+/// DDC/CI can reach. Built-in panels (eDP, LVDS, DSI) are left out.
+pub fn external_screens(connected: &[String]) -> usize {
+    connected
+        .iter()
+        .filter(|name| {
+            let kind = name.split_once('-').map_or(name.as_str(), |(_, kind)| kind);
+            !["eDP", "LVDS", "DSI"]
+                .iter()
+                .any(|panel| kind.starts_with(panel))
+        })
+        .count()
+}
+
 /// A screen found on a bus.
 struct Screen<B> {
     bus: B,
@@ -362,6 +378,7 @@ impl<B: I2cBus, O: FnMut(u32) -> io::Result<B>> Worker<B, O> {
             return;
         }
         let mut requests = Some(requests);
+        let mut rounds = 0;
         loop {
             let request = match &requests {
                 Some(rx) => match rx.recv_timeout(self.poll) {
@@ -383,8 +400,13 @@ impl<B: I2cBus, O: FnMut(u32) -> io::Result<B>> Worker<B, O> {
                 Some(Some(adjust)) => self.adjust(&mut screens, adjust),
                 Some(None) => {
                     let now = connected_screens(&self.sysfs);
-                    if now != connected {
+                    rounds += 1;
+                    // A screen still waking up, or dropped after missed
+                    // reads, is looked for again without a connector change.
+                    let short = screens.len() < external_screens(&now);
+                    if now != connected || (short && rounds >= RESCAN_ROUNDS) {
                         connected = now;
+                        rounds = 0;
                         screens = scan(&candidate_buses(&self.sysfs), &mut self.open, self.timing);
                     } else {
                         self.refresh(&mut screens);
@@ -906,6 +928,56 @@ mod tests {
         dell.lock().unwrap().current = 10;
         drop(published);
         drop(requests);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn only_external_connectors_count_as_ddc_screens() {
+        let connected =
+            ["card1-DP-1", "card1-DP-2", "card1-eDP-1", "card0-HDMI-A-1"].map(String::from);
+        assert_eq!(external_screens(&connected), 3);
+    }
+
+    /// A screen that missed the first scan (still waking up, or its bus
+    /// busy) is found again without a connector change.
+    #[test]
+    fn a_screen_missing_from_the_scan_is_found_later() {
+        let root = tempfile::tempdir().unwrap();
+        for bus in [9, 10] {
+            let dir = root.path().join(format!("class/i2c-dev/i2c-{bus}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("name"), "AMDGPU DM i2c hw bus\n").unwrap();
+        }
+        for connector in ["card1-DP-1", "card1-DP-2"] {
+            let dir = root.path().join(format!("class/drm/{connector}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("status"), "connected\n").unwrap();
+        }
+        let big = monitor("DELL U2724D", 1, 70, 100);
+        let small = monitor("DELL U2424H", 2, 70, 100);
+        small.lock().unwrap().failing = true;
+        let mut worker = fake_worker(vec![(9, big.clone()), (10, small.clone())]);
+        worker.sysfs = root.path().to_path_buf();
+        worker.poll = Duration::from_millis(5);
+
+        let (_requests, rx) = mpsc::channel();
+        let (seen, published) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            worker.run(rx, move |screens| seen.send(screens).is_ok());
+        });
+        let names = |screens: Vec<Backlight>| -> Vec<String> {
+            screens.iter().map(|s| s.label().to_string()).collect()
+        };
+        let first = published.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(names(first), vec!["DELL U2724D"]);
+
+        small.lock().unwrap().failing = false;
+        let second = published.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(names(second), vec!["DELL U2724D", "DELL U2424H"]);
+
+        // A change sent to a closed bar ends the worker.
+        drop(published);
+        big.lock().unwrap().current = 10;
         handle.join().unwrap();
     }
 
