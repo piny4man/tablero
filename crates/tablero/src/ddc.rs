@@ -237,7 +237,7 @@ pub fn connected_screens(sysfs: &Path) -> Vec<String> {
 
 /// How many of the connected DRM connectors are external screens, the ones
 /// DDC/CI can reach. Built-in panels (eDP, LVDS, DSI) are left out.
-pub fn external_screens(connected: &[String]) -> usize {
+fn external_screens(connected: &[String]) -> usize {
     connected
         .iter()
         .filter(|name| {
@@ -953,8 +953,8 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("status"), "connected\n").unwrap();
         }
-        let big = monitor("DELL U2724D", 1, 70, 100);
-        let small = monitor("DELL U2424H", 2, 70, 100);
+        let big = monitor("ACME 27", 1, 70, 100);
+        let small = monitor("ACME 24", 2, 70, 100);
         small.lock().unwrap().failing = true;
         let mut worker = fake_worker(vec![(9, big.clone()), (10, small.clone())]);
         worker.sysfs = root.path().to_path_buf();
@@ -969,11 +969,11 @@ mod tests {
             screens.iter().map(|s| s.label().to_string()).collect()
         };
         let first = published.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(names(first), vec!["DELL U2724D"]);
+        assert_eq!(names(first), vec!["ACME 27"]);
 
         small.lock().unwrap().failing = false;
         let second = published.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(names(second), vec!["DELL U2724D", "DELL U2424H"]);
+        assert_eq!(names(second), vec!["ACME 27", "ACME 24"]);
 
         // A change sent to a closed bar ends the worker.
         drop(published);
