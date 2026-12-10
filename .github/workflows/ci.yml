@@ -19,7 +19,9 @@ env:
 jobs:
   rust:
     name: Rust workspace
-    runs-on: ubuntu-latest
+    # ubuntu-latest became the 26.04 image (2026-12), whose apt lists no
+    # Ubuntu archive, so the -dev packages below cannot be installed.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
