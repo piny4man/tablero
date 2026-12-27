@@ -691,9 +691,12 @@ tablero brightness down 10 # every external screen 10 points darker
 ```
 
 The change is sent at once and the widget shows it straight away. The command
-fails when no bar is running or `ddc` is off, so a key script can fall back to
-`ddcutil`. A screen that misses a read (another program holding its bus) keeps
-its last value; it is dropped only after three misses in a row.
+fails when no bar is running, `ddc` is off, or external screens are connected
+but none of them answers yet, so a key script can fall back to `ddcutil`. A
+screen that misses a read (another program holding its bus) keeps its last
+value; it is dropped only after three misses in a row. A replugged screen is
+looked for at the next key press or poll, then every 2 seconds for about 20
+seconds while it wakes up, and once a minute after that.
 
 The power-profiles-daemon module is enabled by default and uses the daemon's
 advertised profile order for click rotation:

@@ -8,7 +8,8 @@
 //!
 //! A worker thread finds the screens (a bus with an EDID at `0x50` that
 //! answers VCP 0x10 at `0x37`), reads their brightness every few seconds,
-//! looks again when the connected screens change, and applies scroll steps.
+//! looks again when the connected screens change or one of them does not
+//! answer yet, and applies scroll steps.
 //! Steps that arrive while it is busy are added up and sent as one change,
 //! because each DDC/CI transaction takes tens of milliseconds.
 //!
@@ -21,9 +22,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, warn};
 
@@ -52,10 +55,15 @@ const NULL_LENGTH: u8 = 0x80;
 const ATTEMPTS: usize = 3;
 /// How often the worker re-reads brightness changed from a screen's own menu.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
-/// Failed reads in a row before a screen is treated as gone.
+/// Failed reads or writes in a row before a screen is treated as gone.
 const MAX_MISSES: u8 = 3;
-/// Poll rounds between scans while fewer screens answer than are connected.
-const RESCAN_ROUNDS: u32 = 6;
+/// Quick searches for a connected screen that does not answer: a replugged
+/// screen needs a few seconds before its DDC/CI interface is up.
+const QUICK_SEARCHES: u32 = 10;
+/// Quick searches per poll interval.
+const QUICK_PER_POLL: u32 = 5;
+/// Poll intervals between searches once the quick ones found nothing.
+const SLOW_POLLS: u32 = 6;
 /// Prefix that marks an external screen's [`Backlight::name`].
 pub const NAME_PREFIX: &str = "ddc:";
 
@@ -253,10 +261,11 @@ fn external_screens(connected: &[String]) -> usize {
 struct Screen<B> {
     bus: B,
     number: u32,
+    edid: [u8; 128],
     model: Option<String>,
     current: u16,
     maximum: u16,
-    /// Failed reads since the last good one.
+    /// Failed reads and writes since the last good one.
     misses: u8,
 }
 
@@ -273,15 +282,20 @@ impl<B> Screen<B> {
 
 /// Open every candidate bus and keep the ones with a screen that answers.
 /// A screen reachable on two buses (its I2C and its DisplayPort AUX bus)
-/// shows the same EDID on both and is kept once.
+/// shows the same EDID on both and is kept once. `held` screens stay as they
+/// are, without another read that could catch a value from before a write.
 fn scan<B: I2cBus>(
+    held: Vec<Screen<B>>,
     buses: &[u32],
     open: &mut impl FnMut(u32) -> io::Result<B>,
     timing: Timing,
 ) -> Vec<Screen<B>> {
-    let mut seen = HashSet::new();
-    let mut screens = Vec::new();
+    let mut seen: HashSet<_> = held.iter().map(|screen| screen.edid).collect();
+    let mut screens = held;
     for &number in buses {
+        if screens.iter().any(|screen| screen.number == number) {
+            continue;
+        }
         let Ok(mut bus) = open(number) else {
             continue;
         };
@@ -299,6 +313,7 @@ fn scan<B: I2cBus>(
                 screens.push(Screen {
                     bus,
                     number,
+                    edid,
                     model,
                     current,
                     maximum,
@@ -308,6 +323,7 @@ fn scan<B: I2cBus>(
             Err(error) => debug!("ddc: i2c-{number} has an EDID but no brightness: {error}"),
         }
     }
+    screens.sort_by_key(|screen| screen.number);
     screens
 }
 
@@ -348,6 +364,72 @@ pub fn coalesce(first: Adjust, waiting: impl IntoIterator<Item = Adjust>) -> Opt
     })
 }
 
+/// The sending side of the worker's queue, for the bar.
+#[derive(Debug, Clone)]
+pub struct Requests {
+    steps: Sender<Adjust>,
+    unanswered: Arc<AtomicBool>,
+}
+
+/// The worker's side of the queue made by [`requests`].
+#[derive(Debug)]
+pub struct Steps {
+    steps: Receiver<Adjust>,
+    unanswered: Arc<AtomicBool>,
+}
+
+/// A queue of steps for the DDC/CI worker.
+pub fn requests() -> (Requests, Steps) {
+    let (tx, rx) = mpsc::channel();
+    let unanswered = Arc::new(AtomicBool::new(false));
+    (
+        Requests {
+            steps: tx,
+            unanswered: unanswered.clone(),
+        },
+        Steps {
+            steps: rx,
+            unanswered,
+        },
+    )
+}
+
+/// When to look again for a connected screen that does not answer.
+#[derive(Default)]
+struct Search {
+    tries: u32,
+    due: Option<Instant>,
+}
+
+impl Search {
+    /// Plan the next search after a round. `scanned` tells whether the round
+    /// was a search itself; otherwise a planned one keeps its time.
+    fn plan(&mut self, missing: bool, scanned: bool, poll: Duration) {
+        if !missing {
+            *self = Self::default();
+        } else if scanned || self.due.is_none() {
+            let wait = if self.tries < QUICK_SEARCHES {
+                poll / QUICK_PER_POLL
+            } else {
+                poll * SLOW_POLLS
+            };
+            self.tries += 1;
+            self.due = Some(Instant::now() + wait);
+        }
+    }
+
+    fn is_due(&self) -> bool {
+        self.due.is_some_and(|due| Instant::now() >= due)
+    }
+
+    /// How long the worker may wait for a step.
+    fn wait(&self, poll: Duration) -> Duration {
+        self.due.map_or(poll, |due| {
+            due.saturating_duration_since(Instant::now()).min(poll)
+        })
+    }
+}
+
 /// Where the worker finds screens and how it talks to them.
 pub struct Worker<B, O> {
     /// The sysfs root, normally `/sys`.
@@ -358,6 +440,8 @@ pub struct Worker<B, O> {
     pub timing: Timing,
     /// How long to wait for a step before re-reading every screen.
     pub poll: Duration,
+    /// Set while external screens are connected and none of them answers.
+    pub unanswered: Arc<AtomicBool>,
     #[doc(hidden)]
     pub _bus: std::marker::PhantomData<B>,
 }
@@ -372,47 +456,54 @@ impl<B: I2cBus, O: FnMut(u32) -> io::Result<B>> Worker<B, O> {
         mut publish: impl FnMut(Vec<Backlight>) -> bool,
     ) {
         let mut connected = connected_screens(&self.sysfs);
-        let mut screens = scan(&candidate_buses(&self.sysfs), &mut self.open, self.timing);
+        let mut screens = self.search(Vec::new());
+        let mut search = Search::default();
+        search.plan(self.missing(&screens, &connected), true, self.poll);
         let mut sent = snapshot(&screens);
         if !publish(sent.clone()) {
             return;
         }
         let mut requests = Some(requests);
-        let mut rounds = 0;
         loop {
-            let request = match &requests {
-                Some(rx) => match rx.recv_timeout(self.poll) {
-                    Ok(first) => coalesce(first, rx.try_iter()).map(Some),
-                    Err(RecvTimeoutError::Timeout) => Some(None),
+            let wait = search.wait(self.poll);
+            // `quiet` rounds had no step; `step` is `None` in those and when
+            // the waiting steps cancelled out.
+            let (quiet, step) = match &requests {
+                Some(rx) => match rx.recv_timeout(wait) {
+                    Ok(first) => (false, coalesce(first, rx.try_iter())),
+                    Err(RecvTimeoutError::Timeout) => (true, None),
                     Err(RecvTimeoutError::Disconnected) => {
                         requests = None;
-                        Some(None)
+                        (true, None)
                     }
                 },
                 None => {
-                    thread::sleep(self.poll);
-                    Some(None)
+                    thread::sleep(wait);
+                    (true, None)
                 }
             };
-            match request {
-                // Steps that cancelled out.
-                None => continue,
-                Some(Some(adjust)) => self.adjust(&mut screens, adjust),
-                Some(None) => {
-                    let now = connected_screens(&self.sysfs);
-                    rounds += 1;
-                    // A screen still waking up, or dropped after missed
-                    // reads, is looked for again without a connector change.
-                    let short = screens.len() < external_screens(&now);
-                    if now != connected || (short && rounds >= RESCAN_ROUNDS) {
-                        connected = now;
-                        rounds = 0;
-                        screens = scan(&candidate_buses(&self.sysfs), &mut self.open, self.timing);
-                    } else {
-                        self.refresh(&mut screens);
-                    }
-                }
+            // Look for screens before a step too: someone pressing the key
+            // because nothing happens must not hold the search back.
+            let held = screens.len();
+            let now = connected_screens(&self.sysfs);
+            let replugged = now != connected;
+            let scanned = replugged || search.is_due();
+            if replugged {
+                connected = now;
+                search = Search::default();
+                screens = self.search(Vec::new());
+            } else if scanned {
+                screens = self.search(screens);
+            } else if quiet {
+                self.refresh(&mut screens);
             }
+            if let Some(step) = step {
+                self.adjust(&mut screens, step);
+            }
+            if screens.len() < held {
+                search = Search::default();
+            }
+            search.plan(self.missing(&screens, &connected), scanned, self.poll);
             let next = snapshot(&screens);
             if next != sent {
                 sent = next;
@@ -423,8 +514,25 @@ impl<B: I2cBus, O: FnMut(u32) -> io::Result<B>> Worker<B, O> {
         }
     }
 
-    fn adjust(&self, screens: &mut [Screen<B>], adjust: Adjust) {
-        for screen in screens {
+    /// Scan for screens beside the `held` ones.
+    fn search(&mut self, held: Vec<Screen<B>>) -> Vec<Screen<B>> {
+        let buses = candidate_buses(&self.sysfs);
+        scan(held, &buses, &mut self.open, self.timing)
+    }
+
+    /// Whether a connected external screen does not answer. Also records
+    /// whether none does, for [`send_step`].
+    fn missing(&self, screens: &[Screen<B>], connected: &[String]) -> bool {
+        let external = external_screens(connected);
+        self.unanswered
+            .store(external > 0 && screens.is_empty(), Ordering::Relaxed);
+        screens.len() < external
+    }
+
+    /// Step every screen. One that refuses [`MAX_MISSES`] times in a row is
+    /// dropped, so that it is searched for again.
+    fn adjust(&self, screens: &mut Vec<Screen<B>>, adjust: Adjust) {
+        screens.retain_mut(|screen| {
             let next = adjusted_brightness(
                 u32::from(screen.current),
                 u32::from(screen.maximum),
@@ -432,14 +540,21 @@ impl<B: I2cBus, O: FnMut(u32) -> io::Result<B>> Worker<B, O> {
                 adjust.step,
             ) as u16;
             if next == screen.current {
-                continue;
+                return true;
             }
             match write_brightness(&mut screen.bus, next, self.timing) {
                 // Screens are slow to report a new value, so trust the write.
-                Ok(()) => screen.current = next,
-                Err(error) => warn!("ddc: setting i2c-{} failed: {error}", screen.number),
+                Ok(()) => {
+                    screen.current = next;
+                    screen.misses = 0;
+                }
+                Err(error) => {
+                    warn!("ddc: setting i2c-{} failed: {error}", screen.number);
+                    screen.misses += 1;
+                }
             }
-        }
+            screen.misses < MAX_MISSES
+        });
     }
 
     /// Re-read every screen. A failed read keeps the last value: another
@@ -510,14 +625,14 @@ impl I2cBus for I2cDev {
 
 /// Produces [`Msg::ExternalBacklight`] from the DDC/CI worker thread.
 pub struct DdcProducer {
-    requests: Receiver<Adjust>,
+    steps: Steps,
 }
 
 impl DdcProducer {
-    /// A producer that applies the steps arriving on `requests`, which
-    /// [`run_commands`] feeds.
-    pub fn new(requests: Receiver<Adjust>) -> Self {
-        Self { requests }
+    /// A producer that applies the steps arriving on `steps`, the other end
+    /// of the [`Requests`] that [`run_commands`] and [`send_step`] use.
+    pub fn new(steps: Steps) -> Self {
+        Self { steps }
     }
 }
 
@@ -527,7 +642,7 @@ impl Producer for DdcProducer {
     }
 
     fn run(self: Box<Self>, tx: MsgSender) -> ProducerFuture {
-        let requests = self.requests;
+        let Steps { steps, unanswered } = self.steps;
         Box::pin(async move {
             let (done, finished) = tokio::sync::oneshot::channel();
             // Blocking I2C work stays on its own thread, detached so a slow
@@ -540,9 +655,10 @@ impl Producer for DdcProducer {
                         open: I2cDev::open,
                         timing: Timing::SPEC,
                         poll: POLL_INTERVAL,
+                        unanswered,
                         _bus: std::marker::PhantomData,
                     };
-                    worker.run(requests, |screens| {
+                    worker.run(steps, |screens| {
                         tx.send(Msg::ExternalBacklight(screens)).is_ok()
                     });
                     let _ = done.send(());
@@ -554,27 +670,30 @@ impl Producer for DdcProducer {
 }
 
 /// Hand one step to the DDC/CI worker, for `tablero brightness`. `requests`
-/// is `None` when the bar runs without external screen control.
-pub fn send_step(requests: Option<&Sender<Adjust>>, adjust: Adjust) -> Result<(), String> {
+/// is `None` when the bar runs without external screen control. While none of
+/// the connected external screens answers, the step is refused instead of
+/// queued, so the caller can change the brightness another way.
+pub fn send_step(requests: Option<&Requests>, adjust: Adjust) -> Result<(), String> {
     let requests = requests.ok_or(
         "external screen brightness is not enabled (needs the backlight widget with ddc on)",
     )?;
+    if requests.unanswered.load(Ordering::Relaxed) {
+        return Err("no connected external screen answers over DDC/CI".to_string());
+    }
     requests
+        .steps
         .send(adjust)
         .map_err(|_| "the external screen worker has stopped".to_string())
 }
 
 /// Forward backlight scroll steps to the DDC/CI worker. Every step moves
 /// every external screen, whichever screen the widget shows.
-pub async fn run_commands(
-    mut commands: CommandReceiver,
-    requests: Sender<Adjust>,
-) -> ProducerResult {
+pub async fn run_commands(mut commands: CommandReceiver, requests: Requests) -> ProducerResult {
     while let Some(command) = commands.recv().await {
         if let Command::AdjustBacklight {
             direction, step, ..
         } = command
-            && requests.send(Adjust { direction, step }).is_err()
+            && requests.steps.send(Adjust { direction, step }).is_err()
         {
             return Ok(());
         }
@@ -585,7 +704,7 @@ pub async fn run_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::Mutex;
 
     /// A screen on a fake bus: answers EDID reads and VCP 0x10 like a monitor.
     #[derive(Debug)]
@@ -597,6 +716,8 @@ mod tests {
         busy: usize,
         /// Every brightness read fails, as when another program holds the bus.
         failing: bool,
+        /// Every brightness write fails.
+        refusing: bool,
         writes: Vec<Vec<u8>>,
     }
 
@@ -622,6 +743,7 @@ mod tests {
             maximum,
             busy: 0,
             failing: false,
+            refusing: false,
             writes: Vec::new(),
         }))
     }
@@ -648,6 +770,9 @@ mod tests {
         fn write(&mut self, data: &[u8]) -> io::Result<()> {
             let mut monitor = self.monitor.lock().unwrap();
             if self.address == DDC_ADDRESS && data.len() == 7 && data[1] == 0x84 {
+                if monitor.refusing {
+                    return Err(io::Error::other("no acknowledge"));
+                }
                 monitor.current = u16::from_be_bytes([data[4], data[5]]);
             }
             monitor.writes.push(data.to_vec());
@@ -797,6 +922,7 @@ mod tests {
             },
             timing: Timing::NONE,
             poll: Duration::from_secs(60),
+            unanswered: Arc::default(),
             _bus: std::marker::PhantomData,
         }
     }
@@ -805,7 +931,7 @@ mod tests {
     fn a_screen_that_misses_a_read_keeps_its_last_value() {
         let msi = monitor("MSI MAG", 1, 25, 100);
         let mut worker = fake_worker(vec![(9, msi.clone())]);
-        let mut screens = scan(&[9], &mut worker.open, worker.timing);
+        let mut screens = scan(Vec::new(), &[9], &mut worker.open, worker.timing);
         assert_eq!(screens.len(), 1);
 
         // brightness.sh's ddcutil holds the bus: the read fails, the screen stays.
@@ -838,7 +964,7 @@ mod tests {
     fn a_screen_that_keeps_missing_reads_is_dropped() {
         let msi = monitor("MSI MAG", 1, 25, 100);
         let mut worker = fake_worker(vec![(9, msi.clone())]);
-        let mut screens = scan(&[9], &mut worker.open, worker.timing);
+        let mut screens = scan(Vec::new(), &[9], &mut worker.open, worker.timing);
         msi.lock().unwrap().failing = true;
         for _ in 1..MAX_MISSES {
             worker.refresh(&mut screens);
@@ -856,9 +982,19 @@ mod tests {
         };
         assert!(send_step(None, up).unwrap_err().contains("not enabled"));
 
-        let (requests, steps) = mpsc::channel();
+        let (requests, steps) = requests();
         send_step(Some(&requests), up).unwrap();
-        assert_eq!(steps.try_recv().unwrap(), up);
+        assert_eq!(steps.steps.try_recv().unwrap(), up);
+
+        // Refused, not queued: the caller falls back to another tool.
+        steps.unanswered.store(true, Ordering::Relaxed);
+        assert!(
+            send_step(Some(&requests), up)
+                .unwrap_err()
+                .contains("answers")
+        );
+        assert!(steps.steps.try_recv().is_err());
+        steps.unanswered.store(false, Ordering::Relaxed);
 
         drop(steps);
         assert!(
@@ -888,6 +1024,7 @@ mod tests {
             },
             timing: Timing::NONE,
             poll: Duration::from_secs(60),
+            unanswered: Arc::default(),
             _bus: std::marker::PhantomData,
         };
         let (requests, rx) = mpsc::channel();
@@ -981,13 +1118,163 @@ mod tests {
         handle.join().unwrap();
     }
 
+    /// One bus and one external connector, `status` as given.
+    fn one_screen_sysfs(status: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let bus = root.path().join("class/i2c-dev/i2c-9");
+        fs::create_dir_all(&bus).unwrap();
+        fs::write(bus.join("name"), "AMDGPU DM i2c hw bus\n").unwrap();
+        fs::create_dir_all(root.path().join("class/drm/card1-DP-1")).unwrap();
+        plug(&root, status);
+        root
+    }
+
+    fn plug(root: &tempfile::TempDir, status: &str) {
+        let connector = root.path().join("class/drm/card1-DP-1");
+        fs::write(connector.join("status"), format!("{status}\n")).unwrap();
+    }
+
+    const UP: Adjust = Adjust {
+        direction: ScrollDirection::Increase,
+        step: 5.0,
+    };
+
+    /// The first press after a replug finds the screen and steps it, without
+    /// waiting for a quiet poll.
+    #[test]
+    fn a_step_after_a_replug_reaches_the_screen() {
+        let root = one_screen_sysfs("disconnected");
+        let screen = monitor("ACME 27", 1, 10, 100);
+        screen.lock().unwrap().failing = true;
+        let mut worker = fake_worker(vec![(9, screen.clone())]);
+        worker.sysfs = root.path().to_path_buf();
+
+        let (requests, rx) = mpsc::channel();
+        let (seen, published) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            worker.run(rx, move |screens| seen.send(screens).is_ok());
+        });
+        let first = published.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.is_empty());
+
+        screen.lock().unwrap().failing = false;
+        plug(&root, "connected");
+        requests.send(UP).unwrap();
+        let second = published.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(second[0].percent(), 15);
+        assert_eq!(screen.lock().unwrap().current, 15);
+
+        drop(published);
+        screen.lock().unwrap().current = 90;
+        drop(requests);
+        handle.join().unwrap();
+    }
+
+    /// Pressing the key again and again must not put off the search for a
+    /// screen that was still waking up.
+    #[test]
+    fn steady_steps_do_not_hold_back_the_search() {
+        let root = one_screen_sysfs("connected");
+        let screen = monitor("ACME 27", 1, 10, 100);
+        screen.lock().unwrap().failing = true;
+        let mut worker = fake_worker(vec![(9, screen.clone())]);
+        worker.sysfs = root.path().to_path_buf();
+        worker.poll = Duration::from_millis(500);
+
+        let (requests, rx) = mpsc::channel();
+        let (seen, published) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            worker.run(rx, move |screens| seen.send(screens).is_ok());
+        });
+        let first = published.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.is_empty());
+
+        screen.lock().unwrap().failing = false;
+        let found = (0..200).any(|_| {
+            requests.send(UP).unwrap();
+            published.recv_timeout(Duration::from_millis(20)).is_ok()
+        });
+        assert!(found, "the screen was never found while stepping");
+
+        drop(published);
+        screen.lock().unwrap().current = 1;
+        drop(requests);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn the_worker_tells_when_no_connected_screen_answers() {
+        let screen = monitor("ACME 27", 1, 10, 100);
+        let mut worker = fake_worker(vec![(9, screen)]);
+        let external = ["card1-DP-1".to_string()];
+        let panel = ["card1-eDP-1".to_string()];
+        assert!(worker.missing(&[], &external));
+        assert!(worker.unanswered.load(Ordering::Relaxed));
+
+        // Nothing to drive is not a failure.
+        assert!(!worker.missing(&[], &panel));
+        assert!(!worker.unanswered.load(Ordering::Relaxed));
+
+        let screens = scan(Vec::new(), &[9], &mut worker.open, worker.timing);
+        assert!(!worker.missing(&screens, &external));
+        assert!(!worker.unanswered.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn searching_for_a_missing_screen_keeps_the_held_ones() {
+        let big = monitor("ACME 27", 1, 70, 100);
+        let small = monitor("ACME 24", 2, 40, 100);
+        // The big screen is held on its AUX bus and also reachable on 9.
+        let buses = vec![(9, big.clone()), (10, small), (18, big.clone())];
+        let mut worker = fake_worker(buses);
+        let held = scan(Vec::new(), &[18], &mut worker.open, worker.timing);
+        // A screen slow to report a write still answers with its old value.
+        big.lock().unwrap().current = 65;
+        let screens = scan(held, &[9, 10, 18], &mut worker.open, worker.timing);
+        let found: Vec<_> = screens.iter().map(|s| (s.number, s.current)).collect();
+        assert_eq!(found, vec![(10, 40), (18, 70)]);
+    }
+
+    #[test]
+    fn a_screen_that_keeps_refusing_steps_is_dropped() {
+        let screen = monitor("ACME 27", 1, 10, 100);
+        let mut worker = fake_worker(vec![(9, screen.clone())]);
+        let mut screens = scan(Vec::new(), &[9], &mut worker.open, worker.timing);
+        screen.lock().unwrap().refusing = true;
+        for _ in 1..MAX_MISSES {
+            worker.adjust(&mut screens, UP);
+            assert_eq!((screens.len(), screens[0].current), (1, 10));
+        }
+        worker.adjust(&mut screens, UP);
+        assert!(screens.is_empty());
+    }
+
+    #[test]
+    fn searches_start_quick_and_then_slow_down() {
+        let poll = Duration::from_secs(60);
+        let mut search = Search::default();
+        assert_eq!(search.wait(poll), poll);
+        search.plan(true, true, poll);
+        assert!(search.wait(poll) <= poll / QUICK_PER_POLL);
+        // A round that did not search keeps the planned time.
+        let due = search.due;
+        search.plan(true, false, poll);
+        assert_eq!(search.due, due);
+        for _ in 0..QUICK_SEARCHES {
+            search.plan(true, true, poll);
+        }
+        assert!(search.due.unwrap() > Instant::now() + poll);
+        search.plan(false, false, poll);
+        assert!(search.due.is_none());
+    }
+
     /// Read-only check against the real screens: scans, prints, never writes.
     /// Run with `cargo test -p tablero --lib ddc::tests::real -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs DDC/CI screens and i2c-dev access"]
     fn real_screens_answer_brightness_reads() {
         let buses = candidate_buses(Path::new("/sys"));
-        let screens = scan(&buses, &mut I2cDev::open, Timing::SPEC);
+        let screens = scan(Vec::new(), &buses, &mut I2cDev::open, Timing::SPEC);
         for screen in &screens {
             println!(
                 "i2c-{} {:?} {}/{}",
