@@ -1775,7 +1775,7 @@ fn run_internal(
     // External screens get their own worker thread; the sender feeds it the
     // scroll steps the command bridge forwards.
     let ddc_requests = ddc_enabled(&config).then(|| {
-        let (requests, steps) = std::sync::mpsc::channel();
+        let (requests, steps) = ddc::requests();
         producers.push(Box::new(ddc::DdcProducer::new(steps)));
         requests
     });
@@ -1897,7 +1897,7 @@ pub fn run_with_producers(
 fn run_loop(
     config: Config,
     producers: Vec<Box<dyn Producer>>,
-    ddc_requests: Option<std::sync::mpsc::Sender<ddc::Adjust>>,
+    ddc_requests: Option<ddc::Requests>,
     config_path: Option<PathBuf>,
     mut instance: Option<lifecycle::Instance>,
 ) -> Result<(), Box<dyn Error>> {
